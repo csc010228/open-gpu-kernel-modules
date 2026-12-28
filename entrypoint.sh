@@ -1,100 +1,68 @@
 #!/bin/bash
-# Compiles the open kernel modules against the HOST's running kernel, then loads them.
-set -uo pipefail          # not -e: unload must never abort early
+set -euo pipefail
 
-KVER=$(uname -r)
-SRC=/usr/src/open-gpu-kernel-modules
-KO=$SRC/kernel-open
-DRIVER_VERSION="${DRIVER_VERSION:-unknown}"
-
-echo ">> Host kernel: $KVER, driver: $DRIVER_VERSION"
-
+# 安装宿主机内核头文件，用内核 BTF 作为基准编译驱动。
+kver=$(uname -r)
+build=/lib/modules/$kver/build
 apt-get update
-apt-get install -y --no-install-recommends "linux-headers-$KVER"
+apt-get install -y --no-install-recommends "linux-headers-$kver"
+[[ -e "$build/vmlinux" ]] || ln -s /sys/kernel/btf/vmlinux "$build/vmlinux"
+make modules -j"$(nproc)" SYSSRC="$build" CC=gcc-12
+cd kernel-open
 
-# Firmware
-mkdir -p "/lib/firmware/nvidia/$DRIVER_VERSION"
-cp -r /opt/nvidia-firmware/. "/lib/firmware/nvidia/$DRIVER_VERSION/" 2>/dev/null || true
-umount -R -l /run/nvidia/driver 2>/dev/null || true
-mkdir -p /run/nvidia/driver
-mount --make-runbindable /sys 2>/dev/null || true
-mount --make-private /sys 2>/dev/null || true
-mount --rbind / /run/nvidia/driver
-echo -n /run/nvidia/driver/lib/firmware > /sys/module/firmware_class/parameters/path
-
-echo ">> Compiling modules"
-cd "$SRC"
-make modules -j"$(nproc)" SYSSRC="/lib/modules/$KVER/build" CC=gcc-12
-
-# ---------- unload ----------
-unload() {
-  echo ">> Unloading NVIDIA kernel modules"
-
-  # The persistence daemon lives on the HOST; reach it via PID 1's namespaces.
-  nsenter --target 1 --mount --pid -- pkill -x nvidia-persistenced 2>/dev/null || true
-
-  # Unload top-of-chain first. If nvidia_drm fails, the ones below will fail too —
-  # we still attempt all of them so the user sees the full picture.
-  local mods=(nvidia_drm nvidia_uvm nvidia_peermem nvidia_modeset nvidia)
-  local failed=() m
-
-  for m in "${mods[@]}"; do
-    lsmod | grep -q "^$m " || continue
-    echo "   rmmod $m"
-    rmmod "$m" 2>/dev/null || failed+=("$m")
-  done
-
-  # One short retry: a CUDA/persistenced client may just be releasing the GPU.
-  if [ "${#failed[@]}" -gt 0 ]; then
-    sleep 2
-    local still=()
-    for m in "${failed[@]}"; do
-      rmmod "$m" 2>/dev/null || still+=("$m")
-    done
-    failed=("${still[@]}")
+# pahole.sh 可能忽略编码错误，替换旧驱动前先检查模块的 BTF 段。
+for ko in nvidia*.ko; do
+  if ! objdump -h "$ko" | awk '$2 == ".BTF" && $3 ~ /[1-9a-f]/ { found=1 } END { exit !found }'; then
+    echo "$ko 缺少有效的 .BTF 段" >&2
+    exit 1
   fi
+done
 
-  if [ "${#failed[@]}" -gt 0 ]; then
-    echo
-    echo "!! Failed to unload: ${failed[*]}"
-    echo "!! Please rmmod them manually, in this order:"
-    for m in "${failed[@]}"; do
-      echo "!!    sudo rmmod $m"
-    done
-    echo
-  else
-    echo ">> All NVIDIA modules unloaded"
+# 旧驱动仍被占用时停止替换，避免继续卸载其他模块。
+for mod in nvidia_drm nvidia_uvm nvidia_peermem nvidia_modeset nvidia nouveau; do
+  [[ -d /sys/module/$mod ]] || continue
+  if ! rmmod "$mod"; then
+    echo "无法卸载 $mod，请释放宿主机上的 GPU 占用后重试" >&2
+    if [[ $mod == nvidia_drm ]]; then
+      for card in /sys/class/drm/card[0-9]*; do
+        [[ -e "$card/dev" && "$card/device/driver" -ef /sys/bus/pci/drivers/nvidia ]] || continue
+        nsenter -t 1 -m -- cat "/sys/kernel/debug/dri/${card##*card}/clients" >&2 || true
+      done
+    fi
+    exit 1
   fi
+done
 
-  echo -n "" > /sys/module/firmware_class/parameters/path 2>/dev/null || true
-  umount -R -l /run/nvidia/driver 2>/dev/null || true
+# 通过宿主机 PID 让内核读取容器内的 GSP 固件，退出时恢复原路径。
+fw_path=/sys/module/firmware_class/parameters/path
+previous_fw_path=$(cat "$fw_path")
+loaded=()
+cleanup() {
+  # 只逆序卸载本次成功加载的模块。
+  for mod in "${loaded[@]}"; do rmmod "$mod" || true; done
+  echo "$previous_fw_path" > "$fw_path"
 }
+trap cleanup EXIT
+trap 'exit 0' TERM INT
+echo "/proc/$$/root/lib/firmware" > "$fw_path"
 
-# Best-effort clear of any pre-existing modules before loading
-for m in nouveau nvidia_peermem nvidia_drm nvidia_uvm nvidia_modeset nvidia; do
-  rmmod "$m" 2>/dev/null || true
-done
-
-# Resolve dependencies via the HOST's modprobe (insmod doesn't do this)
-echo ">> Loading dependencies"
-for ko in nvidia nvidia-modeset nvidia-uvm nvidia-drm; do
-  for dep in $(modinfo -F depends "$KO/$ko.ko" | tr ',' ' '); do
-    case "$dep" in nvidia*|"") continue ;; esac
-    echo "   modprobe $dep (needed by $ko)"
-    nsenter --target 1 --mount -- modprobe "$dep" || echo "   !! could not load $dep"
+# 用宿主机的 modprobe 加载外部依赖，再加载新模块并检查内核注册的 BTF。
+load_module() {
+  local mod=$1 dep
+  shift
+  for dep in $(modinfo -F depends "$mod.ko" | tr ',' ' '); do
+    [[ $dep == nvidia* ]] || nsenter -t 1 -m -- modprobe "$dep"
   done
-done
+  insmod "$mod.ko" "$@"
+  loaded=("${mod//-/_}" "${loaded[@]}")
+  [[ -s "/sys/kernel/btf/${mod//-/_}" ]] || { echo "内核未注册 $mod 的 BTF" >&2; exit 1; }
+}
+load_module nvidia
+load_module nvidia-modeset
+load_module nvidia-uvm
+load_module nvidia-drm modeset=1
 
-echo ">> Loading modules"
-insmod "$KO/nvidia.ko"
-insmod "$KO/nvidia-modeset.ko"
-insmod "$KO/nvidia-uvm.ko"
-insmod "$KO/nvidia-drm.ko" modeset=1
-
-nvidia-modprobe -c0 -u 2>/dev/null || true
-nvidia-smi || true
-echo ">> Driver loaded. Stop the container to unload."
-
-trap 'unload; exit 0' TERM INT
+# 创建设备节点，保持容器运行直到收到停止信号。
+nvidia-modprobe -c0 -u || true
 sleep infinity &
 wait $!

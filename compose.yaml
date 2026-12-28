@@ -1,0 +1,7 @@
+services:
+  nvidia-driver:
+    image: csc/nvidia-driver:580.196.11-ubuntu22.04
+    build: .
+    container_name: nvidia-driver
+    privileged: true
+    pid: host
