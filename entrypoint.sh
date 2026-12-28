@@ -1,6 +1,17 @@
 #!/bin/bash
 set -euo pipefail
 
+driver_root=/run/nvidia/driver
+if ! mountpoint -q /run/nvidia || [[ $(findmnt -no PROPAGATION /run/nvidia) != *shared* ]]; then
+  echo "请用 /run/nvidia:/run/nvidia:shared 启动驱动容器" >&2
+  exit 1
+fi
+mkdir -p "$driver_root"
+if mountpoint -q "$driver_root"; then
+  echo "$driver_root 已挂载，请检查是否有其他驱动容器或残留挂载" >&2
+  exit 1
+fi
+
 # 安装宿主机内核头文件，用内核 BTF 作为基准编译驱动。
 kver=$(uname -r)
 build=/lib/modules/$kver/build
@@ -37,7 +48,9 @@ done
 fw_path=/sys/module/firmware_class/parameters/path
 previous_fw_path=$(cat "$fw_path")
 loaded=()
+mounted=()
 cleanup() {
+  for target in "${mounted[@]}"; do umount "$target" || true; done
   # 只逆序卸载本次成功加载的模块。
   for mod in "${loaded[@]}"; do rmmod "$mod" || true; done
   echo "$previous_fw_path" > "$fw_path"
@@ -64,5 +77,13 @@ load_module nvidia-drm modeset=1
 
 # 创建设备节点，保持容器运行直到收到停止信号。
 nvidia-modprobe -c0 -u || true
+
+# 通过 shared 卷向宿主机导出 Toolkit 的驱动根目录，避免递归挂载 /run/nvidia。
+for source in / /proc /sys /dev; do
+  target="$driver_root${source%/}"
+  mount --bind "$source" "$target"
+  mounted=("$target" "${mounted[@]}")
+done
+
 sleep infinity &
 wait $!

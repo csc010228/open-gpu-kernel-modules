@@ -45,6 +45,9 @@
 #include "uvm_conf_computing.h"
 #include "uvm_migrate.h"
 
+#define CREATE_TRACE_POINTS
+#include "uvm_tracepoint.h"
+
 typedef enum
 {
     BLOCK_PTE_OP_MAP,
@@ -6051,6 +6054,18 @@ static void block_unmap_cpu(uvm_va_block_t *block,
                             uvm_va_block_region_start(block, subregion),
                             uvm_va_block_region_size(subregion), 1);
 
+        // The requested subregion can include holes. Trace mapped runs before clearing the PTE bits.
+        if (trace_uvm_block_unmap_cpu_enabled()) {
+            const uvm_page_mask_t *mapped_pages = uvm_va_block_map_mask_get(block, UVM_ID_CPU);
+            uvm_va_block_region_t mapped_region;
+
+            for_each_va_block_subregion_in_mask(mapped_region, mapped_pages, subregion) {
+                trace_uvm_block_unmap_cpu(uvm_va_block_region_start(block, mapped_region),
+                                          uvm_va_block_region_size(mapped_region),
+                                          UVM_ID_CPU_VALUE);
+            }
+        }
+
         for (pte_bit = 0; pte_bit < UVM_PTE_BITS_CPU_MAX; pte_bit++)
             uvm_page_mask_region_clear(&block->cpu.pte_bits[pte_bit], subregion);
 
@@ -8086,6 +8101,16 @@ static NV_STATUS block_unmap_gpu(uvm_va_block_t *block,
             uvm_processor_mask_clear(&block->mapped, gpu->id);
     }
 
+    if (trace_uvm_block_unmap_gpu_enabled()) {
+        uvm_va_block_region_t subregion, region = uvm_va_block_region_from_block(block);
+
+        for_each_va_block_subregion_in_mask(subregion, pages_to_unmap, region) {
+            trace_uvm_block_unmap_gpu(uvm_va_block_region_start(block, subregion),
+                                      uvm_va_block_region_size(subregion),
+                                      uvm_id_value(gpu->id));
+        }
+    }
+
     UVM_ASSERT(block_check_mappings(block, block_context));
 
     return uvm_tracker_add_push_safe(out_tracker, &push);
@@ -8431,6 +8456,18 @@ static NV_STATUS block_map_cpu_to(uvm_va_block_t *block,
     // Remove all pages that were newly-mapped from the input mask
     uvm_page_mask_andnot(map_page_mask, map_page_mask, pages_to_map);
 
+    if (trace_uvm_block_map_cpu_to_enabled()) {
+        uvm_va_block_region_t subregion;
+
+        for_each_va_block_subregion_in_mask(subregion, pages_to_map, region) {
+            trace_uvm_block_map_cpu_to(uvm_va_block_region_start(block, subregion),
+                                       uvm_va_block_region_size(subregion),
+                                       UVM_ID_CPU_VALUE,
+                                       uvm_id_value(resident_id),
+                                       new_prot);
+        }
+    }
+
     return status;
 }
 
@@ -8581,6 +8618,18 @@ static NV_STATUS block_map_gpu_to(uvm_va_block_t *va_block,
     // Remove all pages resident on this processor from the input mask, which
     // were newly-mapped.
     uvm_page_mask_andnot(map_page_mask, map_page_mask, pages_to_map);
+
+    if (trace_uvm_block_map_gpu_to_enabled()) {
+        uvm_va_block_region_t subregion, region = uvm_va_block_region_from_block(va_block);
+
+        for_each_va_block_subregion_in_mask(subregion, pages_to_map, region) {
+            trace_uvm_block_map_gpu_to(uvm_va_block_region_start(va_block, subregion),
+                                       uvm_va_block_region_size(subregion),
+                                       uvm_id_value(gpu->id),
+                                       uvm_id_value(resident_id),
+                                       new_prot);
+        }
+    }
 
     UVM_ASSERT(block_check_mappings(va_block, block_context));
 

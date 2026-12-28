@@ -5,3 +5,5 @@ services:
     container_name: nvidia-driver
     privileged: true
     pid: host
+    volumes:
+      - /run/nvidia:/run/nvidia:shared
